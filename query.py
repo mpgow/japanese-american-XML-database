@@ -1,6 +1,7 @@
 import sqlite3
 import os
 from dataclasses import dataclass, field
+from array import array # memory efficient "C-style" arrays for match index at 4-bytes per stored number
 # import fugashi # moved to db creation
 # import pykakasi # moved to db creation
 # import re # for regex (not used yet)
@@ -37,6 +38,38 @@ class SearchOptions:
 class Phrase:
     surface: list # tokens as written raw, ["二世"]
     roma: list # romanized tokens, position aligned
+
+# 4 byte unsigned integers can store page ids and token positions up to ~4 billion
+assert array('I').itemsize >= 4, "this device platform's unsigned int is too small for MatchIndex" # Windows, Mac, and Linux should all pass
+# identifiers for each search wrapped in a single tuple, inputs that affect which matches exist, or orders, are included
+# MatchIndex.isFor() compares these as keys, to verify the search matches the settings used to build the index
+# tuples are immutable so they're hashable, so this function doubles as search-index safety and key generation
+def matchKey(phrase, filters, options):
+    return (tuple(phrase.surface), tuple(phrase.roma), # convert lists to hashable tuples
+            filters.startYear, filters.endYear,
+            tuple(sorted(set(filters.sourceList))), # sort to unify any order when typed in, and set to remove duplicates
+            filters.minConfidence,
+            options.exact, options.sensitive)
+
+# every match of a search (phrase + filters + options) transiently stored as two position-aligned arrays
+# match number n lives at pageIds[n] and tokenIdx[n] to mark which page and where on that page, in iterMatches order
+# index number n thus matches the offset of getSentences
+@dataclass
+class MatchIndex:
+    key: tuple # matchKey() of the search this index was built for
+    phraseLen: int # Length of phrase's tokens, which we use for extracting out matched tokens out of a page
+    pageIds: array = field(default_factory=lambda: array('I')) # page id of each match
+    tokenIdx: array = field(default_factory=lambda: array('I')) # token position of each match in that page
+    writtenCounts: dict = field(default_factory=dict) # stored as written form : count, only filled if built with tallyWritten = True (broad + insensitive pre-scan)
+
+    # more convenient handling
+    # NOTE: this means "if index" checks return false on an existing but empty index; so use, "if index is None" instead for inexistence checks
+    def __len__(self):
+        return len(self.pageIds)
+
+    # returns True if this index was built for this specific blend of phrase, filters, and options
+    def isFor(self, phrase, filters, options):
+        return self.key == matchKey(phrase, filters, options)
 
 # if tokens contain quotation marks, double it to make it SQL safe for querying
 def ftsPhrase(tokens):
@@ -196,12 +229,15 @@ def askIndex(total):
         idx = input(prompt)
     return int(idx)
 
-def askContinue():
+# Another: show a different match from the same search (re-using the index)
+# Continue: start a new search
+def askContinue(allowAnother=False):
+    choices = ("Another", "Continue", "Exit") if allowAnother else ("Continue", "Exit")
     while True:
-        answer = input("{ Exit | Continue }: ")
-        if answer in ("Exit", "Continue"):
+        answer = input("{ " + " | ".join(choices) + " }: ")
+        if answer in (choices):
             return answer
-        print("Answer must be Exit or Continue, try again")
+        print(f"Answer must be {', '.join(choices[:-1])} or {choices[-1]}, try again") # grabs all up to last item which is always Exit, and then adds "or Exit" to end of whatever list
 
 # handle SQL filters
 def buildFilters(filters): # startYear, endYear, sourceList, minConfidence
@@ -257,11 +293,11 @@ def extractSentence(surfaceTokens, i, phraseLen):
 def countMatches(connection, phrase, filters, options):
     return sum(1 for match in iterMatches(connection, phrase, filters, options))
 
-# Finds the desired number of matches, and can start at a specific index
+# finds the desired number of matches, and can start at a specific index
 # TODO: Might want to print confidence of that specific page as a sanity point
-# Avoid counting in terminal prints due to line scroll limits
+# avoid counting in terminal prints due to line scroll limits
 # since iterMatches returns a generator, it cannot be sliced to access specific indices, hence the use of enumerate
-def getSentences(connection, phrase, filters, options, offset=0, limit=1): # require limit >= 1
+def getSentences(connection, phrase, filters, options, offset=0, limit=1): # require offset >= 0, limit >= 1
     phraseLen = len(phrase.surface)
     results = []
     cachedId, surfaceTokens = None, None # consecutive matches on same page reuse one read and one split
@@ -276,6 +312,45 @@ def getSentences(connection, phrase, filters, options, offset=0, limit=1): # req
                         "sentence": joinOCRChar(extractSentence(surfaceTokens, i, phraseLen))})
         if len(results) >= limit: # stop check after each append to avoid asking generator to check extra pages
             break # collected the desired number of results, return them
+    return results
+
+# match index is used for efficient scan analysis, remember where every match is so searching for a specific index uses a quick lookup rather than a full rescan
+# Step 1: iterMatches matches everything; index thus agrees with it using the same SQL, same order, and same rules
+# Step 2: Every match stores only page id and token position, 8 bytes total in the two arrays, never storing text
+# Step 3: (if tallyWritten == True): count each written form to be shown by the showCounts table print
+#         the page's display text will be needed to be read in the scan, but the one read is re-used if multiple matches on that page
+#         tallyWritten is meant for the broad + case-insensitive scan that main() pre-empts the option input stage with
+def buildMatchIndex(connection, phrase, filters, options, tallyWritten=False):
+    index = MatchIndex(key=matchKey(phrase, filters, options), phraseLen=len(phrase.surface))
+    cachedId, surfaceTokens = None, None # consecutive matches on same page reuse one read and one split
+    for pageId, i, date in iterMatches(connection, phrase, filters, options):
+        index.pageIds.append(pageId)
+        index.tokenIdx.append(i)
+        if tallyWritten:
+            if pageId != cachedId:
+                surfaceTokens = connection.execute("SELECT tokenizedText FROM pages WHERE id = ?", [pageId]).fetchone()[0].split()
+                cachedId = pageId
+            written = ' '.join(surfaceTokens[i:i + index.phraseLen])
+            index.writtenCounts[written] = index.writtenCounts.get(written, 0) + 1
+    return index
+
+# follows similar structure as getSentences, which is persisted for testing
+# reads from offset to offset + limit - 1 directly from the index
+# no scanning, one read per distinct page for display; returns [] for any attempt to grab beyond last match
+def getSentencesFromIndex(connection, index, offset=0, limit=1): # require offset >= 0, limit >= 1
+    if offset < 0 or limit < 1: # sanity check inputs
+        raise ValueError(f"offset must be >= 0 and limit >= 1; offset input was {offset}, limit input was {limit}")
+    results = []
+    cachedId, surfaceTokens, date = None, None, None # consecutive matches on same page reuse one read and one split
+    for n in range(offset, min(offset + limit, len(index))): # cap range to either last match if less than the desired offset
+        pageId, i = index.pageIds[n], index.tokenIdx[n]
+        if pageId != cachedId:
+            text, date = connection.execute("SELECT tokenizedText, date FROM pages WHERE id = ?", [pageId]).fetchone()
+            surfaceTokens = text.split()
+            cachedId = pageId
+        results.append({"matchedAs": ' '.join(surfaceTokens[i:i + index.phraseLen]),
+                        "date": date,
+                        "sentence": joinOCRChar(extractSentence(surfaceTokens, i, index.phraseLen))})
     return results
 
 def main(db = DB_PATH): 
@@ -294,21 +369,27 @@ def main(db = DB_PATH):
                 print("No results found for those filters")
                 continue
             showHistogram(histogram)
-            counts = getOccurrenceCounts(connection, phrase, filters)
-            showCounts(counts, phrase)
+            # guaranteed one full scan, data exploration of all candidate pages before selecting options
+            # builds the broad + case-insensitive index for efficient lookup and written-form counts for display
+            index = buildMatchIndex(connection, phrase, filters, SearchOptions(), tallyWritten=True) # Using default Search Options
+            showCounts(index.writtenCounts, phrase)
             options = askOptions()
-            if not options.exact and not options.sensitive: # 1 of 4 case where we can re-use counts.values(), but requires getOccurrenceCounts & iterMatches agree in this mode
-                total = sum(counts.values())
-            else:
-                total = countMatches(connection, phrase, filters, options)
+            if not index.isFor(phrase, filters, options): # Any case that isn't broad + case-insensitive needs a second full scan
+                index = buildMatchIndex(connection, phrase, filters, options)
+            total = len(index)
             if total == 0:
                 print("No matches with those matching options")
+                answer = askContinue() # zero-matches so disallow use of empty index
             else:
-                idx = askIndex(total) # enforces valid index choices
-                hits = getSentences(connection, phrase, filters, options, offset=idx, limit=1)
-                print(f"[matched as: {hits[0]['matchedAs']}] {hits[0]['date']}") # naively prints the only result we request from getSentences
-                print(hits[0]["sentence"])
-            if askContinue() == "Exit":
+                while True: 
+                    idx = askIndex(total) # enforces valid index choices
+                    hits = getSentencesFromIndex(connection, index, offset=idx, limit=1) # still default display only one sentence for now
+                    print(f"[matched as: {hits[0]['matchedAs']}] {hits[0]['date']}") # naively prints the only result we request
+                    print(hits[0]["sentence"])
+                    answer = askContinue(allowAnother=True)
+                    if answer != "Another":
+                        break
+            if answer == "Exit":
                 break
     except (KeyboardInterrupt, EOFError): # Ctrl-C or Ctrl-D exits cleanly
         print("User cancelled process")

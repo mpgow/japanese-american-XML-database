@@ -1,9 +1,13 @@
 UCB/
 *.xml
 *.db
+audit_alignment.py
 test.py
+test_index.py
+time_index.py
 time_searches.py
 time_searches_stamped.py
 profile_scan.py
+diagnose_first_sentence.py
 __pycache__/
 *.pyc
