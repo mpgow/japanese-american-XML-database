@@ -4,6 +4,7 @@ UCB/
 audit_alignment.py
 test.py
 test_index.py
+test_old_forms.py
 time_index.py
 time_searches.py
 time_searches_stamped.py

@@ -6,6 +6,7 @@ from array import array # memory efficient "C-style" arrays for match index at 4
 # import pykakasi # moved to db creation
 # import re # for regex (not used yet)
 from xml_extraction_unicode import joinOCRChar, tokenizeTriplet
+from old_forms import oldSpellings
 
 # Hard-coded, from directory of parent folder names
 newspapers = {"jan" : "jan_NichibeiShinbun_Japanese American News",
@@ -94,6 +95,20 @@ def parsePhrase(text):
         return None # no searchable tokens
     return Phrase(surface=surface, roma=roma)
 
+# converts to old spellings of the actual written text from the database, most common first
+# returns [(spelling, pages)] over the whole archive; via index lookup, no page scanning
+# currently oldSpellings is imported in case of a rebuild that replaces this approach
+def findOldForms(connection, text):
+    found = []
+    for spelling in oldSpellings(text):
+        variant = parsePhrase(spelling)
+        if variant is None:
+            continue
+        pages = connection.execute("SELECT COUNT(*) FROM pages_fts WHERE tokenizedText MATCH ?", [ftsPhrase(variant.surface)]).fetchone()[0]
+        if pages:
+            found.append((spelling, pages))
+    return sorted(found, key=lambda pair: pair[1], reverse=True)
+
 # General database overview for sense of scale
 def getOverview(connection):
     totalPages = connection.execute("SELECT COUNT(*) FROM pages").fetchone()[0] # one off query safe to use connection shortcut
@@ -172,6 +187,16 @@ def showCounts(counts, phrase):
     for written, n in counts.items():
         print(f"{written}: {n}")
     print(f"{counts.get(' '.join(phrase.surface), 0)} total appearances matched your exact input (case and transliteration sensitive)")
+
+# Heads up that old forms may exist for the inputted phrase(s)
+def showOldForms(connection, phrase):
+    typed = ''.join(phrase.surface)
+    found = findOldForms(connection, typed)
+    if found:
+        print(f"\nNote: {typed} has old written forms in this database (whole archive, before applying filters):")
+        for spelling, pages in found:
+            print(f" {spelling} : {pages} pages")
+        print("Your current search may miss them. To see one, start a new search for those characters and select E (exact).\n")
 
 # Refine search results
 def askFilters():
@@ -363,6 +388,7 @@ def main(db = DB_PATH):
             phrase = askPhrase()
             if phrase is None:
                 continue
+            showOldForms(connection, phrase)
             filters = askFilters()
             histogram = getYearHistogram(connection, phrase, filters)
             if not histogram:
