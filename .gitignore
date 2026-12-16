@@ -1,4 +1,5 @@
 UCB/
+.venv/
 *.xml
 *.db
 audit_alignment.py
