@@ -3,8 +3,10 @@ import os
 import pathlib
 import sqlite3
 
-from fastapi import FastAPI
-from pydantic import BaseModel
+import threading
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field
+from functools import lru_cache
 
 import query # loads tokenizer for a few seconds on server startup
 
@@ -51,3 +53,30 @@ def loadOverview():
 @app.get("/overview", response_model=Overview)
 def overview():
     return loadOverview() # separate caching from unhashable pydantic request objects
+
+# tokenizer thread-safety unknown, so only one request at a time may use it
+tokenizerLock = threading.Lock()
+
+# what the browser sends to /phrase
+class PhraseRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=200) # Pydantic rejects empty or huge input before running code
+
+# what /phrase sends back, typed text split into tokens plus each token's romanized reading
+class PhraseResponse(BaseModel):
+    surface: list[str]
+    roma: list[str]
+
+# splits the typed phrase into tokens while holding the lock
+# returns None when nothing searchable is left
+# do not nest calls because of lock
+def parseTyped(text):
+    with tokenizerLock: # FastAPI runs plain def routes on several worker threads, so lock when uncertain
+        return query.parsePhrase(text)
+
+# POST /phrase: shows how the tokenizer split what the user typed
+@app.post("/phrase", response_model=PhraseResponse)
+def phrase(request: PhraseRequest): # Enforce browser must send a PhraseRequest, cannot open /phrase in address bar
+    parsed = parseTyped(request.text)
+    if parsed is None:
+        raise HTTPException(status_code=422, detail="No searchable tokens in that text") # e.g. a whitespace
+    return PhraseResponse(surface=parsed.surface, roma=parsed.roma)
